@@ -13,9 +13,11 @@ After an update:
 
 1. Put the three counts that it prints into [`Properties.antt`](../../rattle/library/core/proofs/Values/Text/Char/Properties.antt). The proof refuses a table with other ones.
 2. Change `UNICODE_VERSION` in [`char.rt`](../../rattle/library/third_party/rust/core/src/char.rt), and the version in [`NOTICE`](../../rattle/NOTICE).
-3. Write the expected output of `rattle/tests/library/text/unicode.rt` and `escapes.rt` anew, with the same `rustc`, and that of `renamed/names.rs`, which prints the version.
+3. Write the expected output of `rattle/tests/library/text/unicode.rt` and `escapes.rt` anew, with the same `rustc` (without their line `#![dialect(Rust)]`, which it refuses), and that of `renamed/names.rs`, which prints the version.
 
 If a table has more blocks than its type can number, the script says so and stops. The type is then to be changed by hand, as `ROW_OF`'s was for Unicode 18.
+
+It also stops if another character than U+0130 has a lowercase longer than one character. The tables have no place for that: `to_lowercase` in `core`'s [`char/unicode.rt`](../../rattle/library/core/src/char/unicode.rt) does U+0130 by hand.
 
 Six characters look wrong next to the files of Unicode, and are right. They come out by themselves, since the script asks Rust:
 

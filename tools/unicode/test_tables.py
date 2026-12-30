@@ -49,12 +49,16 @@ def cases(found, name):
     return result
 
 
+def lowercase(found):
+    return {**cases(found, "LOWERCASE"), **tables.LONG_LOWERCASE}
+
+
 class Tables(unittest.TestCase):
     def test_the_committed_tables_come_out_again(self):
         texts, found = committed()
         uppercase = cases(found, "UPPERCASE")
         uppercase.update({word[0]: word[1:] for word in found["LONG_UPPERCASE"]})
-        new = tables.arrays(properties(found), cases(found, "LOWERCASE"), uppercase)
+        new = tables.arrays(properties(found), lowercase(found), uppercase)
         self.assertEqual(new, found)
         for name, text in texts.items():
             version = tables.VERSION.search(text)[0].split()[-1]
@@ -98,12 +102,12 @@ class Tables(unittest.TestCase):
         new = tables.written(text, {"ROW_OF"}, "2.0.0", {"ROW_OF": [7, 255]})
         self.assertEqual(new, "//! Generated data of Unicode 2.0.0.\nconst ROW_OF: &[u8; 2] = &[\n    7, 255,\n];")
 
-    def run_in_a_copy(self, texts, *arguments):
+    def run_in_a_copy(self, texts, *arguments, more_lowercase={}):
         """The status of the script in a folder with these files, what it says, and the files after it."""
         _, found = committed()
         uppercase = cases(found, "UPPERCASE")
         uppercase.update({word[0]: word[1:] for word in found["LONG_UPPERCASE"]})
-        answers = "18.0.0", properties(found), cases(found, "LOWERCASE"), uppercase
+        answers = "18.0.0", properties(found), {**lowercase(found), **more_lowercase}, uppercase
         said = io.StringIO()
         with tempfile.TemporaryDirectory() as folder:
             folder = pathlib.Path(folder)
@@ -123,6 +127,13 @@ class Tables(unittest.TestCase):
         self.assertEqual((status, after), (1, wrong))
         self.assertIn("would change tables.rt", said)
         self.assertEqual(self.run_in_a_copy(wrong)[::2], (0, texts))
+
+    def test_a_longer_lowercase_that_the_library_lacks_is_an_error(self):
+        texts, _ = committed()
+        for more in ({0x1E9E: [0x73, 0x73]}, {0x130: [0x69]}):
+            status, said, after = self.run_in_a_copy(texts, "--check", more_lowercase=more)
+            self.assertEqual((status, after), (2, texts))
+            self.assertIn(f"the lowercase of U+{min(more):04X}", said)
 
     def test_no_file_is_written_if_an_array_is_missed_in_one(self):
         texts, _ = committed()

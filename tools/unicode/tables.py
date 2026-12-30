@@ -28,6 +28,8 @@ FILES = {
 CODES = 0x110000
 # What a code that is no character has: it is escaped.
 NO_CHARACTER = 1 << 6
+# The characters whose lowercase is longer than one. No table has them: `to_lowercase` in core's `char/unicode.rt` does.
+LONG_LOWERCASE = {0x130: [0x69, 0x307]}
 # The longest line of each array. They differ, so that an update shows only what is new.
 WIDTHS = {"PAGE_OF": 99, "ROW_OF": 99, "CELL_OF": 99, "CELLS": 100, "LONG_UPPERCASE": 120}
 RUN_WIDTH = 112
@@ -105,6 +107,12 @@ def runs(cases):
 
 
 def arrays(properties, lowercase, uppercase):
+    long_lowercase = {code: other for code, other in lowercase.items() if len(other) > 1}
+    for code in sorted(long_lowercase.keys() | LONG_LOWERCASE.keys()):
+        if long_lowercase.get(code) != LONG_LOWERCASE.get(code):
+            raise ValueError(
+                f"the lowercase of U+{code:04X} is longer than one character, or was: change `to_lowercase` in core's "
+                "char/unicode.rt by hand, and LONG_LOWERCASE here")
     result = tree(properties)
     result["LOWERCASE_RUNS"], result["LOWERCASE_TARGETS"] = runs(lowercase)
     result["UPPERCASE_RUNS"], result["UPPERCASE_TARGETS"] = runs(uppercase)
@@ -163,7 +171,11 @@ def main(arguments=None):
     options = parser.parse_args(arguments)
 
     version, *characters = ask(options.rustc)
-    new = arrays(*characters)
+    try:
+        new = arrays(*characters)
+    except ValueError as error:
+        print(error, file=sys.stderr)
+        return 2
     changed = {}
     for name, names in FILES.items():
         old = (FOLDER / name).read_text(encoding="utf-8")
