@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright 2026 Open Rattle contributors
+# Copyright 2026 Rattle Foundation contributors
 # SPDX-License-Identifier: Apache-2.0
 """Write core's tables of Unicode from what Rust's library says of each character.
 
@@ -7,7 +7,8 @@
     python3 tools/unicode/tables.py --rustc PATH       # with another one
     python3 tools/unicode/tables.py --check            # write nothing, and fail if a file would change
 
-It replaces the arrays in rattle/library/core/src/third_party/unicode and leaves the rest of the files alone.
+It replaces the arrays in rattle/library/core/src/third_party/unicode and leaves the rest of the files alone. If it
+doesn't find one of them, it writes nothing and fails.
 README.md says what to do after an update."""
 import argparse
 import pathlib
@@ -19,7 +20,11 @@ import textwrap
 
 HERE = pathlib.Path(__file__).resolve().parent
 FOLDER = HERE.parents[1] / "rattle/library/core/src/third_party/unicode"
-FILES = ("properties.rt", "tables.rt")
+# The arrays that each file has.
+FILES = {
+    "properties.rt": {"PAGE_OF", "ROW_OF", "CELL_OF", "CELLS"},
+    "tables.rt": {"LOWERCASE_RUNS", "LOWERCASE_TARGETS", "UPPERCASE_RUNS", "UPPERCASE_TARGETS", "LONG_UPPERCASE"},
+}
 CODES = 0x110000
 # What a code that is no character has: it is escaped.
 NO_CHARACTER = 1 << 6
@@ -32,19 +37,25 @@ VERSION = re.compile(r"(Generated data of Unicode )\d+\.\d+\.\d+")
 
 
 def ask(rustc):
-    """The version of Unicode in that compiler's library, its properties by code, and its two maps of cases."""
+    """The version of Unicode in that compiler's library, its properties by code, and its two maps of cases. A map has
+    only the characters that have another case."""
+    properties, lowercase, uppercase = bytearray([NO_CHARACTER]) * CODES, {}, {}
     with tempfile.TemporaryDirectory() as folder:
         program = pathlib.Path(folder) / "characters"
         subprocess.run([rustc, "--edition", "2021", "-O", "-o", program, HERE / "characters.rs"], check=True)
-        lines = subprocess.run([program], check=True, capture_output=True, text=True).stdout.splitlines()
-    properties, lowercase, uppercase = [NO_CHARACTER] * CODES, {}, {}
-    for line in lines[1:]:
-        code, byte, lower, upper = line.split()
-        code = int(code, 16)
-        properties[code] = int(byte, 16)
-        lowercase[code] = [int(it, 16) for it in lower.split(",")]
-        uppercase[code] = [int(it, 16) for it in upper.split(",")]
-    return lines[0], properties, lowercase, uppercase
+        with subprocess.Popen([program], stdout=subprocess.PIPE, encoding="utf-8") as answers:
+            version = answers.stdout.readline().strip()
+            for line in answers.stdout:
+                code, byte, *others = line.split()
+                code = int(code, 16)
+                properties[code] = int(byte, 16)
+                for cases, other in zip((lowercase, uppercase), others):
+                    other = [int(it, 16) for it in other.split(",")]
+                    if other != [code]:
+                        cases[code] = other
+        if answers.returncode:
+            raise subprocess.CalledProcessError(answers.returncode, program)
+    return version, properties, lowercase, uppercase
 
 
 def blocks(items, size):
@@ -118,19 +129,31 @@ def lined(words, width):
     return textwrap.wrap(" ".join(words), width, initial_indent="    ", subsequent_indent="    ")
 
 
-def written(text, version, new):
-    """The text of a file with the new arrays in place of its own."""
+def written(text, names, version, new):
+    """The text of a file with the new arrays in place of its own, which have to be the named ones."""
+    found = []
 
-    def array(found):
-        head, name, kind, middle, _, end = found.groups()
+    def array(it):
+        head, name, kind, middle, _, end = it.groups()
+        found.append(name)
         items = new[name]
         if max(items) >> int(kind[1:]):
             raise ValueError(f"{name} has {max(items)}, which is no {kind}: give it a larger type by hand")
         return f"{head}{len(items)}{middle}{spelled(name, items)}{end}"
 
-    text = ARRAY.sub(array, text)
-    text = LONG.sub(lambda it: it[1] + spelled(it[2], new[it[2]]) + it[4], text)
-    return VERSION.sub(lambda it: it[1] + version, text)
+    def long(it):
+        found.append(it[2])
+        return it[1] + spelled(it[2], new[it[2]]) + it[4]
+
+    text = LONG.sub(long, ARRAY.sub(array, text))
+    text, versions = VERSION.subn(lambda it: it[1] + version, text)
+    # What a pattern misses would stay as it is, and `--check` would call it right.
+    wrong = [f"{name} is there {found.count(name)} times" for name in sorted(names) if found.count(name) != 1]
+    if versions != 1:
+        wrong.append(f"the line with the version is there {versions} times")
+    if wrong:
+        raise ValueError(f"written another way than this script knows: {', '.join(wrong)}")
+    return text
 
 
 def main(arguments=None):
@@ -141,15 +164,20 @@ def main(arguments=None):
 
     version, *characters = ask(options.rustc)
     new = arrays(*characters)
-    changed = []
-    for name in FILES:
-        path = FOLDER / name
-        old = path.read_text(encoding="utf-8")
-        text = written(old, version, new)
+    changed = {}
+    for name, names in FILES.items():
+        old = (FOLDER / name).read_text(encoding="utf-8")
+        try:
+            text = written(old, names, version, new)
+        except ValueError as error:
+            print(f"{name}: {error}", file=sys.stderr)
+            return 2
         if text != old:
-            changed.append(name)
-            if not options.check:
-                path.write_text(text, encoding="utf-8")
+            changed[name] = text
+    if not options.check:
+        for name, text in changed.items():
+            with open(FOLDER / name, "w", encoding="utf-8", newline="\n") as file:
+                file.write(text)
     verb = "would change" if options.check else "changed"
     print(f"Unicode {version}: " + (f"{verb} {' and '.join(changed)}" if changed else "nothing changes"))
     counts = {"pages": max(new["PAGE_OF"]) + 1, "rows": max(new["ROW_OF"]) + 1, "cells": max(new["CELL_OF"]) + 1}

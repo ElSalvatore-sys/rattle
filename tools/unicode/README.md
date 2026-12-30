@@ -3,9 +3,11 @@
 [`tables.py`](tables.py) writes the arrays in [`core`'s `third_party/unicode`](../../rattle/library/core/src/third_party/unicode): the properties of each character, and its other case. It takes them from what Rust's library answers, so `core` agrees with the `rustc` that you run it with. Python 3.10 and that `rustc` are enough.
 
 ```sh
-python3 tools/unicode/tables.py --check    # does the library here say the same as this rustc?
+python3 tools/unicode/tables.py --check    # are the two files what this rustc gives?
 python3 tools/unicode/tables.py            # write the two files
 ```
+
+`--check` compares these two files and nothing else: `UNICODE_VERSION`, say, may still be the old one. It fails if an array isn't written the way the script knows, and so does the script without it, before it writes a file.
 
 After an update:
 
