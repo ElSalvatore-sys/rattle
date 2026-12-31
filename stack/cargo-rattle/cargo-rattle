@@ -6223,8 +6223,8 @@ class _DocProcesses:
         with self.lock:
             if self.stopped:
                 raise KeyboardInterrupt
-            proc = start_program(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                                 encoding="utf-8", errors="replace", **options)
+            proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                                    encoding="utf-8", errors="replace", **options)
             self.running.add(proc)
         try:
             with proc:  # which closes the pipe, and doesn't read on: a child of `proc` may hold it open
@@ -6620,10 +6620,9 @@ def write_saved_samples(path, name, samples):
 def _run_once(program, folder):
     """(seconds, returncode, stderr) of one run of a benchmark program; its stdout is dropped."""
     started = time.perf_counter()
-    done = subprocess.run([str(program)], cwd=folder, stdin=subprocess.DEVNULL,
-                          stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
-                          encoding="utf-8", errors="replace", timeout=_BENCH_RUN_SECONDS,
-                          check=False)
+    done = run_program([str(program)], _BENCH_RUN_SECONDS, cwd=folder, stdin=subprocess.DEVNULL,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
+                       encoding="utf-8", errors="replace")
     return time.perf_counter() - started, done.returncode, done.stderr or ""
 
 
@@ -6715,7 +6714,8 @@ def cmd_bench(args):
         command = app_command(compiler, crates, sorted(crates), file, program)
         shown = visible(file.relative_to(package).as_posix())
         try:
-            built = _DocProcesses().run(command, _DOC_BUILD_SECONDS)
+            built = run_program(command, _DOC_BUILD_SECONDS, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                text=True, encoding="utf-8", errors="replace")
             problem = (None if built.returncode == 0
                        else "the benchmark did not compile:\n" + _output_of(built))
         except subprocess.TimeoutExpired:
@@ -6809,9 +6809,8 @@ def fuzz_run_input(program, folder, data, seconds):
     path = folder / "input"
     path.write_bytes(data)
     try:
-        done = subprocess.run([str(program), str(path)], cwd=folder, stdin=subprocess.DEVNULL,
-                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=seconds,
-                              check=False)
+        done = run_program([str(program), str(path)], seconds, cwd=folder, stdin=subprocess.DEVNULL,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     except subprocess.TimeoutExpired:
         return "timeout", 0, "", ""
     return (fuzz_kind(done.returncode), done.returncode,
@@ -7018,9 +7017,8 @@ def _fuzz_build(package, name, file, args):
     program = work / "target.bin"
     command = app_command(compiler, crates, sorted(crates), file, program)
     try:
-        built = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                               text=True, encoding="utf-8", errors="replace",
-                               timeout=_DOC_BUILD_SECONDS, check=False)
+        built = run_program(command, _DOC_BUILD_SECONDS, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            text=True, encoding="utf-8", errors="replace")
     except subprocess.TimeoutExpired:
         die("the build took more than %d seconds" % _DOC_BUILD_SECONDS)
     if built.returncode != 0:
@@ -9657,18 +9655,31 @@ def ctrl_c_waits():
                 before(*came[0])
 
 
-def start_program(command, stop=subprocess.Popen.kill, **options):
-    """`subprocess.Popen`, for a program that Ctrl+C has to end: STOP does that if it comes while the program starts."""
+def _communicate(proc, timeout):
+    """`proc.communicate`, in short waits: a Ctrl+C that comes just before a wait is seen after it."""
+    end = time.monotonic() + timeout
+    while True:
+        try:
+            return proc.communicate(timeout=max(0, min(0.5, end - time.monotonic())))
+        except subprocess.TimeoutExpired:
+            if time.monotonic() >= end:
+                raise
+
+
+def run_program(command, timeout, stop=subprocess.Popen.kill, **options):
+    """`subprocess.run`, for a program that Ctrl+C has to end. STOP does that, also if the Ctrl+C comes while
+    the program starts, and when the time is up."""
     proc = None
     try:
         with ctrl_c_waits():
             proc = subprocess.Popen(command, **options)
-        return proc
+        out, err = _communicate(proc, timeout)
     except BaseException:
         if proc is not None:
-            with proc:  # which waits for it, and closes its pipes
+            with proc:  # which waits for it, and closes its pipes: a child of it may hold them open
                 stop(proc)
         raise
+    return subprocess.CompletedProcess(command, proc.returncode, out, err)
 
 
 def each_done(futures):
@@ -9685,21 +9696,13 @@ def run_compiler(command, cwd, seconds=_BUILD_SECONDS):
     """Run the compiler: (status, stdout, stderr). Ctrl+C stops it, and then this raises
     KeyboardInterrupt. Nothing goes through a shell."""
     try:
-        proc = start_program(command, cwd=str(cwd), stdin=subprocess.DEVNULL,
-                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        done = run_program(command, seconds, cwd=str(cwd), stdin=subprocess.DEVNULL,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     except OSError as e:
         die("could not start the compiler %s: %s" % (command[0], e))
-    try:
-        out, err = proc.communicate(timeout=seconds)
     except subprocess.TimeoutExpired:
-        proc.kill()
-        proc.communicate()
         die("the compiler took more than %d seconds" % seconds)
-    except BaseException:  # Ctrl+C: the compiler has been sent it as well; make sure it ends
-        proc.kill()
-        proc.wait()
-        raise
-    return (proc.returncode, out.decode("utf-8", "replace"), err.decode("utf-8", "replace"))
+    return (done.returncode, done.stdout.decode("utf-8", "replace"), done.stderr.decode("utf-8", "replace"))
 
 
 def _rel(path, base):
@@ -16555,23 +16558,55 @@ def exit_text(code):
     return "exit status: %d" % code
 
 
-@contextlib.contextmanager
-def _passed_on_to(proc):
-    """A `kill` of this process reaches it alone: SIGTERM and SIGHUP go on to PROC, which decides what to do. A signal
-    that somebody has set to be ignored (`nohup`) stays so."""
-    was = {}
+def _run_to_its_end(command):
+    """The status of COMMAND, a program that decides itself what a signal does. A `kill` of this process reaches it alone:
+    SIGTERM and SIGHUP go on to the program, also one that comes while it starts, and so does a Ctrl+C then, which may have
+    come too early for it. A signal that somebody has set to be ignored (`nohup`) stays so."""
+    was, early, proc, starting = {}, [], None, True
+
+    def pass_on(got, _):
+        if starting:
+            early.append(got)
+        else:
+            proc.send_signal(got)
+
     for name in ("SIGTERM", "SIGHUP"):
         number = getattr(signal, name, None)
         if number is not None and signal.getsignal(number) == signal.SIG_DFL:
             try:
-                was[number] = signal.signal(number, lambda got, _: proc.send_signal(got))
+                was[number] = signal.signal(number, pass_on)
             except ValueError:  # not the main thread
                 pass
     try:
-        yield
+        while True:
+            try:
+                if proc is None:
+                    try:
+                        with ctrl_c_waits():
+                            proc = subprocess.Popen(command)
+                    except OSError as e:
+                        _not_started(command[0], e)
+                starting = False
+                while early:
+                    proc.send_signal(early[0])
+                    del early[0]
+                return proc.wait()
+            except KeyboardInterrupt:  # it reaches the program as well, which decides what to do, and so do we after it
+                if proc is None:
+                    raise
+                if starting and not IS_WINDOWS:  # there each program of the console gets it, and `send_signal` can't send it
+                    early.append(signal.SIGINT)
     finally:
         for number, handler in was.items():
             signal.signal(number, handler)
+
+
+def _not_started(program, error):
+    if getattr(error, "winerror", None) == 206:  # Windows starts no program by a path of 260 characters or more
+        die("could not start %s: its path is %d characters long, which is too long. Move the project to a "
+            "shorter folder, such as C:\\work, or name a short one with --target-dir"
+            % (program, len(program)))
+    die("could not start %s: %s" % (program, error))
 
 
 def cmd_run(args):
@@ -16579,21 +16614,7 @@ def cmd_run(args):
     program = programs[0]
     shown = os.path.relpath(program) if _same_drive(program) else str(program)
     say("Running", "`%s`" % shown, job.quiet)
-    try:
-        proc = subprocess.Popen([str(program)] + list(args.rest))
-    except OSError as e:
-        if getattr(e, "winerror", None) == 206:  # Windows starts no program by a path of 260 characters or more
-            die("could not start %s: its path is %d characters long, which is too long. Move the project to a "
-                "shorter folder, such as C:\\work, or name a short one with --target-dir"
-                % (program, len(str(program))))
-        die("could not start %s: %s" % (program, e))
-    with _passed_on_to(proc):
-        while True:
-            try:  # Ctrl+C reaches the program as well; it decides what to do, and so do we after it
-                code = proc.wait()
-                break
-            except KeyboardInterrupt:
-                continue
+    code = _run_to_its_end([str(program)] + list(args.rest))
     if code != 0:
         print("error: process didn't exit successfully: `%s` (%s)" % (shown, exit_text(code)),
               file=sys.stderr)
@@ -20434,25 +20455,17 @@ def _doctor_step(args, cwd, compiler):
                    **{RECORD_HOME_ENV: home})
         start = time.time()
         try:
-            proc = start_program([sys.executable, os.path.abspath(__file__)] + args, _stop_tree, cwd=str(cwd), env=env,
-                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                 start_new_session=not IS_WINDOWS)
+            done = run_program([sys.executable, os.path.abspath(__file__)] + args, _DOCTOR_SECONDS, _stop_tree, cwd=str(cwd),
+                               env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                               start_new_session=not IS_WINDOWS)  # which the Ctrl+C doesn't reach outside Windows
         except OSError as e:
             return -1, "cannot start %s: %s" % (sys.executable, e), "", 0.0
-        try:
-            out, err = proc.communicate(timeout=_DOCTOR_SECONDS)
         except subprocess.TimeoutExpired:
-            _stop_tree(proc)
-            proc.communicate()
             return None, "it took more than %d seconds" % _DOCTOR_SECONDS, "", time.time() - start
-        except KeyboardInterrupt:  # outside Windows the step has its own session, which the Ctrl+C doesn't reach
-            _stop_tree(proc)
-            proc.communicate()
-            raise
-    out, err = out.decode("utf-8", "replace"), err.decode("utf-8", "replace")
+    out, err = done.stdout.decode("utf-8", "replace"), done.stderr.decode("utf-8", "replace")
     said = [l.strip() for l in (err + "\n" + out).splitlines() if l.strip()]
     errors = [l for l in said if l.startswith(("error", "cargo rattle:", "cargo-rattle:"))]
-    return proc.returncode, (errors or said or ["it said nothing"])[-1], out, time.time() - start
+    return done.returncode, (errors or said or ["it said nothing"])[-1], out, time.time() - start
 
 
 _LOW_MEMORY = ("the system stopped it for lack of memory (the proof of the smallest package needs about "

@@ -26,6 +26,16 @@ RUN = START + textwrap.dedent("""
     m.run_build = lambda args, what: (types.SimpleNamespace(quiet=True), [sys.executable])
     m.cmd_run(types.SimpleNamespace(rest=["-c", sys.argv[1]]))
 """)
+# The same, but the program is a `sleep`, and `run` alone gets signal argv[1] before anybody knows its process.
+RUN_EARLY = START + textwrap.dedent("""
+    popen = m.subprocess.Popen
+    def early(_, **options):
+        proc = popen(["/bin/sleep", "60"], **options)
+        print(proc.pid, flush=True)
+        os.kill(os.getpid(), int(sys.argv[1]))
+        return proc
+    m.subprocess.Popen = early
+""") + RUN[len(START):]
 WATCH = START + textwrap.dedent("""
     import test_check_watch as t
     class Closed:  # a terminal that isn't there any more, once the watch has stopped
@@ -109,6 +119,18 @@ class LeftRunning(Case):
         for number in (signal.SIGTERM, signal.SIGHUP):
             with self.subTest(number=number):
                 status, pid = self.signalled(RUN, SLEEPS, number)
+                self.assertTrue(self.gone(pid), "the program was left running")
+                self.assertEqual(status, 101)
+
+    def test_a_signal_while_run_starts_the_program_goes_on_to_it(self):
+        for number in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+            with self.subTest(number=number):
+                run = subprocess.Popen([sys.executable, "-B", "-c", RUN_EARLY, str(int(number))],
+                                       stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                       preexec_fn=lambda: signal.signal(number, signal.SIG_DFL))
+                self.addCleanup(run.stdout.close)
+                pid = int(run.stdout.readline())
+                status = run.wait(20)
                 self.assertTrue(self.gone(pid), "the program was left running")
                 self.assertEqual(status, 101)
 

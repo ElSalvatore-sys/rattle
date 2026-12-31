@@ -52,10 +52,11 @@ class Interrupt(unittest.TestCase):
         exe.write_text('#!/bin/sh\n[ "$1" = build ] || { echo usage; exit 0; }\ntrap "" INT\necho $$ >> "%s"\nexec sleep 60\n' % self.started, encoding="utf-8")
         exe.chmod(0o755)
         self.package = self.tmp / "tiny"
-        for name in ("benches", "src"):
+        for name in ("benches", "fuzz/fuzz_targets", "src"):
             (self.package / name).mkdir(parents=True)
         (self.package / "Rattle.json").write_text(MANIFEST, encoding="utf-8")
         (self.package / "benches" / "slow.rt").write_text("fn main() {}\n", encoding="utf-8")
+        (self.package / "fuzz" / "fuzz_targets" / "slow.rt").write_text("fn main() {}\n", encoding="utf-8")
         example = "/// ```\n/// assert!(true);\n/// ```\npub fn f%d() {}\n"
         (self.package / "src" / "lib.rt").write_text("".join(example % i for i in range(3)), encoding="utf-8")
 
@@ -104,6 +105,9 @@ class Interrupt(unittest.TestCase):
     def test_bench_says_one_word(self):
         self.interrupted("bench")
 
+    def test_fuzz_stops_its_build(self):
+        self.interrupted("fuzz", "run", "slow")
+
     def test_ctrl_c_while_a_program_is_started_ends_it(self):
         popen, started = subprocess.Popen, []
 
@@ -116,7 +120,8 @@ class Interrupt(unittest.TestCase):
         compiler = types.SimpleNamespace(exe=self.compiler / "rattle")
         for name, start in (
                 ("build", lambda: cargo_rattle.run_compiler(["rattle"], self.tmp)),
-                ("bench and test --doc", lambda: cargo_rattle._DocProcesses().run(["rattle"], 60)),
+                ("a run of bench", lambda: cargo_rattle._run_once("slow", self.tmp)),
+                ("a run of fuzz", lambda: cargo_rattle.fuzz_run_input("slow", self.tmp, b"", 60)),
                 ("doctor", lambda: cargo_rattle._doctor_step(["build"], self.tmp, compiler))):
             with self.subTest(name):
                 before = signal.getsignal(signal.SIGINT)
@@ -131,13 +136,43 @@ class Interrupt(unittest.TestCase):
         # A signal that another thread takes does not wake the main one, as if it had come just before the wait.
         thread = threading.Timer(0.2, lambda: signal.pthread_kill(threading.get_ident(), signal.SIGINT))
         in_time = threading.Timer(20, never.set_result, [None])
-        for timer in (thread, in_time):
-            timer.start()
-            self.addCleanup(timer.cancel)
-        with self.assertRaises(KeyboardInterrupt):
+        self.addCleanup(in_time.cancel)
+        with self.assertRaises(KeyboardInterrupt):  # on a busy machine it can come before the loop
+            in_time.start()
+            thread.start()
             for _ in cargo_rattle.each_done([never]):
                 pass
         self.assertFalse(never.done())
+
+    def test_ctrl_c_just_before_the_wait_for_a_program_ends_it(self):
+        thread = threading.Timer(0.5, lambda: signal.pthread_kill(threading.get_ident(), signal.SIGINT))
+        start = time.monotonic()
+        with self.assertRaises(KeyboardInterrupt):
+            thread.start()
+            cargo_rattle.run_program(["/bin/sh", "-c", 'trap "" INT; exec sleep 20'], 60, stderr=subprocess.PIPE)
+        self.assertLess(time.monotonic() - start, 10)
+
+    def test_a_program_that_writes_slowly_is_read_to_its_end(self):
+        """`run_program` reads in short waits: none of them may lose a part."""
+        script = "for i in 1 2 3; do echo out$i; echo err$i >&2; sleep 0.4; done; exit 3"
+        done = cargo_rattle.run_program(["/bin/sh", "-c", script], 60, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.assertEqual((done.returncode, done.stdout, done.stderr), (3, "out1\nout2\nout3\n", "err1\nerr2\nerr3\n"))
+        with self.assertRaises(subprocess.TimeoutExpired):
+            cargo_rattle.run_program(["/bin/sh", "-c", "exec sleep 20"], 0.7, stdout=subprocess.PIPE)
+
+    def test_ctrl_c_just_before_test_waits_ends_the_tests(self):
+        program = self.tmp / "tests"
+        program.write_text('#!/bin/sh\ntrap "" INT\nexec sleep 20\n', encoding="utf-8")
+        program.chmod(0o755)
+        job = types.SimpleNamespace(project=types.SimpleNamespace(folder=self.tmp))
+        run = cargo_rattle._TestRun(job, None, types.SimpleNamespace(threads=2), False)
+        run.one = lambda test: (run.process(program, test, None), "", "")
+        thread = threading.Timer(0.5, lambda: signal.pthread_kill(threading.get_ident(), signal.SIGINT))
+        start = time.monotonic()
+        with self.assertRaises(KeyboardInterrupt):
+            thread.start()
+            run.run([("a", "a", "passes"), ("b", "b", "passes"), ("c", "c", "passes")])
+        self.assertLess(time.monotonic() - start, 10)
 
     def test_ctrl_c_in_a_wait_gives_the_locks_back(self):
         """Else the thread that ends the future waits for its lock, and the command never ends."""
